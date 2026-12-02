@@ -21,6 +21,7 @@ The engine also:
 from __future__ import annotations
 
 import collections
+from datetime import datetime
 import hashlib
 import json
 import logging
@@ -42,9 +43,11 @@ from core.config import normalize_room_id
 from core.muxer import find_ffmpeg, mux_stream_copy
 from core.net import (
     NetError,
+    ProxyConfigError,
     chaturbate_headers,
     build_opener,
     http_request,
+    normalize_proxy,
 )
 
 logger = logging.getLogger(__name__)
@@ -506,8 +509,12 @@ def probe_room(room_id: str, proxy: str = "", *, prefer_ts: bool = True) -> Stre
 
     # --- 4. Interpret -----------------------------------------------------
     if hls_url and status not in _BLOCKED_STATUSES:
+        prefetched_text = ""
+        prefetched_final_url = ""
         if prefer_ts and "playlist_sfm4s.m3u8" in hls_url:
-            hls_url = _prefer_ts_playlist(hls_url, user, proxy)
+            hls_url, prefetched_text, prefetched_final_url = _prefer_ts_playlist_with_body(
+                hls_url, user, proxy
+            )
         width = _int_or_zero(payload.get("width") if isinstance(payload, dict) else 0)
         height = _int_or_zero(payload.get("height") if isinstance(payload, dict) else 0)
 
@@ -518,9 +525,17 @@ def probe_room(room_id: str, proxy: str = "", *, prefer_ts: bool = True) -> Stre
         selected_video_url = ""
         selected_audio_url = ""
         try:
-            m_res = http_request(hls_url, headers=_media_headers(user), proxy=proxy, timeout=6)
-            if m_res.ok and "#EXTM3U" in m_res.text:
-                pl = parse_hls_playlist(m_res.text, hls_url)
+            if prefetched_text and "#EXTM3U" in prefetched_text:
+                m_text = prefetched_text
+                m_base = prefetched_final_url or hls_url
+            else:
+                m_res = http_request(hls_url, headers=_media_headers(user), proxy=proxy, timeout=6)
+                m_text = m_res.text if (m_res.ok and "#EXTM3U" in m_res.text) else ""
+                raw_url = getattr(m_res, "url", None)
+                m_base = raw_url if (m_text and isinstance(raw_url, str) and raw_url) else hls_url
+
+            if m_text:
+                pl = parse_hls_playlist(m_text, m_base)
                 if pl.is_master and pl.variants:
                     max_v = max(pl.variants, key=lambda v: (v.height, v.bandwidth))
                     if max_v.height > 0:
@@ -589,24 +604,36 @@ def _int_or_zero(value: object) -> int:
         return 0
 
 
+def _prefer_ts_playlist_with_body(
+    hls_url: str, room: str, proxy: str
+) -> tuple[str, str, str]:
+    """Prefer the MPEG-TS playlist when Chaturbate advertises CMAF/fMP4.
+
+    Returns ``(chosen_url, playlist_text, final_url)`` so callers do not have
+    to re-fetch the master playlist (which may carry a single-use token).
+    """
+    alt = hls_url.replace("playlist_sfm4s.m3u8", "playlist.m3u8")
+    if alt == hls_url:
+        return hls_url, "", ""
+    try:
+        res = http_request(alt, headers=_media_headers(room), proxy=proxy, timeout=8)
+        if res.ok and "#EXTM3U" in res.text:
+            logger.debug("probe %s: using TS playlist variant", room)
+            return alt, res.text, res.url or alt
+        logger.debug("probe %s: TS playlist unavailable (HTTP %s)", room, res.status)
+    except NetError as exc:
+        logger.debug("probe %s: TS playlist check failed (%s)", room, exc)
+    return hls_url, "", ""
+
+
 def _prefer_ts_playlist(hls_url: str, room: str, proxy: str) -> str:
     """Prefer the MPEG-TS playlist when Chaturbate advertises CMAF/fMP4.
 
     TS is far more forgiving to remux on low-end Android; fMP4 remains supported
     when no TS variant exists.
     """
-    alt = hls_url.replace("playlist_sfm4s.m3u8", "playlist.m3u8")
-    if alt == hls_url:
-        return hls_url
-    try:
-        res = http_request(alt, headers=_media_headers(room), proxy=proxy, timeout=8)
-        if res.ok and "#EXTM3U" in res.text:
-            logger.debug("probe %s: using TS playlist variant", room)
-            return alt
-        logger.debug("probe %s: TS playlist unavailable (HTTP %s)", room, res.status)
-    except NetError as exc:
-        logger.debug("probe %s: TS playlist check failed (%s)", room, exc)
-    return hls_url
+    chosen_url, _, _ = _prefer_ts_playlist_with_body(hls_url, room, proxy)
+    return chosen_url
 
 
 def probe_hls(
@@ -918,14 +945,28 @@ def record_stream_to_disk(
                         # the single-stream Python recorder cannot record both audio & video.
                         # Delegate to ffmpeg recorder if ffmpeg is available.
                         if chosen.audio_group and playlist.audio_playlists.get(chosen.audio_group):
-                            if find_ffmpeg():
+                            if not _is_socks_proxy(proxy) and find_ffmpeg():
                                 logger.info(
                                     "record_stream_to_disk: master playlist has separated audio group (%r) "
                                     "- delegating to ffmpeg recorder to preserve audio",
                                     chosen.audio_group,
                                 )
+                                delegated_info = StreamInfo(
+                                    room_id=info.room_id,
+                                    is_live=True,
+                                    hls_url=info.hls_url,
+                                    width=info.width,
+                                    height=info.height,
+                                    room_status=info.room_status,
+                                    resolution_label=info.resolution_label,
+                                    selected_variant_idx=playlist.variants.index(chosen),
+                                    selected_height=chosen.height or info.selected_height,
+                                    selected_width=chosen.width or info.selected_width,
+                                    selected_video_url=chosen.url,
+                                    selected_audio_url=playlist.audio_playlists[chosen.audio_group],
+                                )
                                 return record_stream_ffmpeg(
-                                    info=info,
+                                    info=delegated_info,
                                     out_mp4=out_path,
                                     stop_event=stop_event,
                                     max_duration_sec=0,
@@ -933,10 +974,11 @@ def record_stream_to_disk(
                                     on_progress=on_progress,
                                     proxy=proxy,
                                     min_valid_bytes=min_valid_bytes,
+                                    _allow_python_fallback=False,
                                 )
                             logger.warning(
                                 "record_stream_to_disk: stream has separated audio group but ffmpeg "
-                                "is not available - recording VIDEO-ONLY"
+                                "is unavailable (or SOCKS proxy in use) - recording VIDEO-ONLY"
                             )
 
                         if chosen.url and chosen.url != playlist_url:
@@ -1148,6 +1190,139 @@ def _call_reprobe(
     return result if isinstance(result, StreamInfo) else None
 
 
+def _is_socks_proxy(proxy: str) -> bool:
+    """Return True if proxy uses a SOCKS scheme unsupported by ffmpeg -http_proxy."""
+    if not proxy or not proxy.strip():
+        return False
+    try:
+        info = normalize_proxy(proxy)
+    except ProxyConfigError:
+        return False
+    return bool(info and info.scheme.startswith("socks"))
+
+
+def _ffmpeg_headers_str(clean_room: str) -> str:
+    user_agent = chaturbate_headers(clean_room).get(
+        "User-Agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    )
+    return (
+        f"User-Agent: {user_agent}\r\n"
+        f"Referer: https://chaturbate.com/{clean_room}/\r\n"
+        f"Origin: https://chaturbate.com\r\n"
+    )
+
+
+def _resolve_ffmpeg_media_inputs(
+    info: StreamInfo,
+    clean_room: str,
+    proxy: str,
+    max_height: int,
+) -> tuple[str, Optional[str], int, bool]:
+    """Resolve ``(video_url, audio_url, target_idx, using_master_input)`` for FFmpeg.
+
+    Note: When a master playlist is resolved to a variant sub-playlist
+    (``chosen.url``), FFmpeg receives a single-variant media playlist that has
+    only Program 0 (``0:v:0`` / ``0:a:0?``), NEVER ``0:p:<target_idx>:v:0``.
+    """
+    target_idx = getattr(info, "selected_variant_idx", 0)
+    selected_video_url = getattr(info, "selected_video_url", "") or ""
+    video_url = selected_video_url or info.hls_url
+    audio_url = getattr(info, "selected_audio_url", "") or None
+    using_master_input = False
+
+    if not selected_video_url:
+        try:
+            m_res = http_request(info.hls_url, headers=_media_headers(clean_room), proxy=proxy, timeout=8)
+            if m_res.ok and "#EXTM3U" in m_res.text:
+                raw_url = getattr(m_res, "url", None)
+                base_url = raw_url if (isinstance(raw_url, str) and raw_url) else info.hls_url
+                m_pl = parse_hls_playlist(m_res.text, base_url)
+                if m_pl.is_master and m_pl.variants:
+                    chosen = select_variant(m_pl.variants, max_height=max_height)
+                    if chosen and chosen in m_pl.variants:
+                        target_idx = m_pl.variants.index(chosen)
+                        video_url = chosen.url
+                        if chosen.audio_group and chosen.audio_group in m_pl.audio_playlists:
+                            audio_url = m_pl.audio_playlists[chosen.audio_group]
+                    else:
+                        using_master_input = True
+                    max_var = max(m_pl.variants, key=lambda v: (v.height, v.bandwidth))
+                    chosen_h = chosen.height if chosen else 0
+                    chosen_w = chosen.width if chosen else 0
+                    logger.info(
+                        "ffmpeg: room %s broadcasting at %dp (%dx%d), recording at %dp (%dx%d) [variant %d]",
+                        clean_room,
+                        max_var.height, max_var.width, max_var.height,
+                        chosen_h, chosen_w, chosen_h,
+                        target_idx,
+                    )
+        except Exception as exc:
+            logger.debug("ffmpeg: variant probe error for %s: %s", clean_room, exc)
+
+    return video_url, audio_url, target_idx, using_master_input
+
+
+def _build_ffmpeg_hls_input_args(
+    ffmpeg_bin: str,
+    headers_str: str,
+    resilience_args: list[str],
+    proxy: str,
+    video_url: str,
+    audio_url: Optional[str],
+    target_idx: int,
+    using_master_input: bool,
+    extra_pre_args: Optional[list[str]] = None,
+) -> list[str]:
+    """Construct FFmpeg binary, input, resilience, proxy, and stream-map arguments."""
+    cmd = [ffmpeg_bin, "-y"]
+    if extra_pre_args:
+        cmd.extend(extra_pre_args)
+    cmd.extend(["-headers", headers_str])
+    cmd.extend(resilience_args)
+    if proxy:
+        cmd.extend(["-http_proxy", proxy])
+
+    if audio_url:
+        cmd.extend(["-i", video_url, "-headers", headers_str])
+        cmd.extend(resilience_args)
+        if proxy:
+            cmd.extend(["-http_proxy", proxy])
+        cmd.extend([
+            "-i", audio_url,
+            "-map", "0:v:0",
+            "-map", "1:a:0?",
+            "-c", "copy",
+        ])
+    elif using_master_input:
+        cmd.extend([
+            "-i", video_url,
+            "-map", f"0:p:{target_idx}:v:0",
+            "-map", f"0:p:{target_idx}:a:0?",
+            "-c", "copy",
+        ])
+    else:
+        cmd.extend([
+            "-i", video_url,
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-c", "copy",
+        ])
+    return cmd
+
+
+def _terminate_ffmpeg_gracefully(proc: subprocess.Popen, q_timeout: float = 60.0) -> None:
+    """Ask FFmpeg to quit via 'q' (allowing +faststart moov rewrite), then escalate."""
+    try:
+        proc.communicate(input="q", timeout=q_timeout)
+    except (subprocess.TimeoutExpired, Exception):
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 def record_stream_ffmpeg(
     info: StreamInfo,
     out_mp4: Path | str,
@@ -1158,6 +1333,8 @@ def record_stream_ffmpeg(
     proxy: str = "",
     min_valid_bytes: int = 0,
     max_height: int = DEFAULT_MAX_RECORDING_HEIGHT,
+    reprobe_fn: Optional[Callable[[], Optional[StreamInfo]]] = None,
+    _allow_python_fallback: bool = True,
 ) -> Path | None:
     """Record an HLS live stream directly to MP4 via ffmpeg subprocess.
 
@@ -1173,6 +1350,8 @@ def record_stream_ffmpeg(
         on_progress: Progress callback(bytes_written, elapsed_seconds).
         proxy: Optional HTTP/HTTPS proxy.
         min_valid_bytes: Minimum bytes required to consider the recording valid.
+        max_height: Resolution ceiling (default 1080).
+        reprobe_fn: Optional callable returning fresh StreamInfo for fallback.
 
     Returns:
         Path to the recorded MP4 file, or None if failed.
@@ -1182,8 +1361,9 @@ def record_stream_ffmpeg(
         return None
 
     ffmpeg_bin = find_ffmpeg()
-    if not ffmpeg_bin:
-        logger.warning("record_stream_ffmpeg: ffmpeg binary not found, falling back to python recorder")
+    if not ffmpeg_bin or (_allow_python_fallback and _is_socks_proxy(proxy)):
+        reason = "ffmpeg binary not found" if not ffmpeg_bin else "SOCKS proxy unsupported by ffmpeg -http_proxy"
+        logger.warning("record_stream_ffmpeg: %s, falling back to python recorder", reason)
         return record_stream_to_disk(
             info=info,
             out_mp4=out_mp4,
@@ -1191,6 +1371,7 @@ def record_stream_ffmpeg(
             max_bytes=max_bytes,
             on_progress=on_progress,
             proxy=proxy,
+            reprobe_fn=reprobe_fn,
             min_valid_bytes=min_valid_bytes,
         )
 
@@ -1199,46 +1380,10 @@ def record_stream_ffmpeg(
     temp_target = out_path.with_name(f"{out_path.stem}.part{out_path.suffix}")
 
     clean_room = normalize_room_id(info.room_id) or "stream"
-    user_agent = chaturbate_headers(clean_room).get(
-        "User-Agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    headers_str = _ffmpeg_headers_str(clean_room)
+    video_url, audio_url, target_idx, using_master_input = _resolve_ffmpeg_media_inputs(
+        info, clean_room, proxy, max_height
     )
-    headers_str = (
-        f"User-Agent: {user_agent}\r\n"
-        f"Referer: https://chaturbate.com/{clean_room}/\r\n"
-        f"Origin: https://chaturbate.com\r\n"
-    )
-
-    # Determine optimal recording quality (capped at max_height, default 1080p)
-    target_idx = getattr(info, "selected_variant_idx", 0)
-    has_variants = bool(getattr(info, "selected_video_url", ""))
-    video_url = getattr(info, "selected_video_url", "") or info.hls_url
-    audio_url = getattr(info, "selected_audio_url", "") or None
-
-    if not has_variants:
-        try:
-            m_res = http_request(info.hls_url, headers=_media_headers(clean_room), proxy=proxy, timeout=8)
-            if m_res.ok and "#EXTM3U" in m_res.text:
-                m_pl = parse_hls_playlist(m_res.text, info.hls_url)
-                if m_pl.is_master and m_pl.variants:
-                    has_variants = True
-                    chosen = select_variant(m_pl.variants, max_height=max_height)
-                    if chosen and chosen in m_pl.variants:
-                        target_idx = m_pl.variants.index(chosen)
-                        video_url = chosen.url
-                        if chosen.audio_group and chosen.audio_group in m_pl.audio_playlists:
-                            audio_url = m_pl.audio_playlists[chosen.audio_group]
-                    max_var = max(m_pl.variants, key=lambda v: (v.height, v.bandwidth))
-                    logger.info(
-                        "record_stream_ffmpeg: room %s broadcasting at %dp (%dx%d), recording at %dp (%dx%d) [variant %d]",
-                        clean_room,
-                        max_var.height, max_var.width,
-                        chosen.height if chosen else 0,
-                        chosen.width if chosen else 0,
-                        target_idx,
-                    )
-        except Exception as exc:
-            logger.debug("record_stream_ffmpeg: variant probe error for %s: %s", clean_room, exc)
 
     resilience_args = [
         "-rw_timeout", "15000000",
@@ -1253,42 +1398,16 @@ def record_stream_ffmpeg(
         "-reconnect_delay_max", "10",
     ]
 
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-headers", headers_str,
-    ]
-    cmd.extend(resilience_args)
-
-    if proxy:
-        cmd.extend(["-http_proxy", proxy])
-
-    if audio_url:
-        cmd.extend([
-            "-i", video_url,
-            "-headers", headers_str,
-        ])
-        cmd.extend(resilience_args)
-        if proxy:
-            cmd.extend(["-http_proxy", proxy])
-        cmd.extend([
-            "-i", audio_url,
-            "-c", "copy",
-        ])
-    elif has_variants:
-        cmd.extend([
-            "-i", video_url,
-            "-map", f"0:p:{target_idx}:v:0",
-            "-map", f"0:p:{target_idx}:a:0?",
-            "-c", "copy",
-        ])
-    else:
-        cmd.extend([
-            "-i", info.hls_url,
-            "-map", "0:v:0",
-            "-map", "0:a:0?",
-            "-c", "copy",
-        ])
+    cmd = _build_ffmpeg_hls_input_args(
+        ffmpeg_bin=ffmpeg_bin,
+        headers_str=headers_str,
+        resilience_args=resilience_args,
+        proxy=proxy,
+        video_url=video_url,
+        audio_url=audio_url,
+        target_idx=target_idx,
+        using_master_input=using_master_input,
+    )
 
     if max_duration_sec and max_duration_sec > 0:
         cmd.extend(["-t", str(max_duration_sec)])
@@ -1306,6 +1425,7 @@ def record_stream_ffmpeg(
     ffmpeg_log = log_dir / f"ffmpeg_{clean_room}.log"
     err_f = None
     proc: Optional[subprocess.Popen] = None
+    retcode: Optional[int] = None
     try:
         try:
             err_f = open(ffmpeg_log, "w", encoding="utf-8", errors="replace")
@@ -1323,14 +1443,7 @@ def record_stream_ffmpeg(
         while proc.poll() is None:
             if stop_event.is_set():
                 logger.info("record_stream_ffmpeg: stop_event set, stopping ffmpeg gracefully for %s", clean_room)
-                try:
-                    proc.communicate(input="q", timeout=8)
-                except (subprocess.TimeoutExpired, Exception):
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                _terminate_ffmpeg_gracefully(proc, q_timeout=60.0)
                 break
 
             now = time.monotonic()
@@ -1348,28 +1461,14 @@ def record_stream_ffmpeg(
 
             if cur_bytes >= max_bytes:
                 logger.info("record_stream_ffmpeg: max_bytes reached (%d bytes), stopping %s", cur_bytes, clean_room)
-                try:
-                    proc.communicate(input="q", timeout=8)
-                except (subprocess.TimeoutExpired, Exception):
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                _terminate_ffmpeg_gracefully(proc, q_timeout=60.0)
                 break
 
             time.sleep(1.0)
 
         # Ensure process has fully exited and flushed output to disk
         if proc.poll() is None:
-            try:
-                proc.communicate(input="q", timeout=5)
-            except (subprocess.TimeoutExpired, Exception):
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+            _terminate_ffmpeg_gracefully(proc, q_timeout=30.0)
         else:
             try:
                 proc.wait(timeout=5)
@@ -1411,9 +1510,9 @@ def record_stream_ffmpeg(
                 pass
         release_os_memory()
 
+    valid_floor = max(min_valid_bytes, MIN_VALID_STREAM_BYTES)
     if temp_target.exists():
         size = temp_target.stat().st_size
-        valid_floor = max(min_valid_bytes, MIN_VALID_STREAM_BYTES)
         if size >= valid_floor:
             if out_path.exists():
                 try:
@@ -1432,6 +1531,30 @@ def record_stream_ffmpeg(
                 temp_target.unlink()
             except OSError:
                 pass
+
+    if (
+        _allow_python_fallback
+        and reprobe_fn is not None
+        and retcode not in (0, None)
+        and not stop_event.is_set()
+    ):
+        logger.warning(
+            "record_stream_ffmpeg: ffmpeg exited with error (%s) and no saved file for %s; "
+            "falling back to python HLS recorder",
+            retcode, clean_room,
+        )
+        fallback_info = _call_reprobe(reprobe_fn) or info
+        if fallback_info and fallback_info.is_live and fallback_info.hls_url:
+            return record_stream_to_disk(
+                info=fallback_info,
+                out_mp4=out_path,
+                stop_event=stop_event,
+                max_bytes=max_bytes,
+                on_progress=on_progress,
+                proxy=proxy,
+                reprobe_fn=reprobe_fn,
+                min_valid_bytes=min_valid_bytes,
+            )
 
     return None
 
@@ -1464,36 +1587,10 @@ def record_stream_segmented(
     out_dir.mkdir(parents=True, exist_ok=True)
     clean_room = normalize_room_id(info.room_id) or "stream"
 
-    user_agent = chaturbate_headers(clean_room).get(
-        "User-Agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    headers_str = _ffmpeg_headers_str(clean_room)
+    video_url, audio_url, target_idx, using_master_input = _resolve_ffmpeg_media_inputs(
+        info, clean_room, proxy, max_height
     )
-    headers_str = (
-        f"User-Agent: {user_agent}\r\n"
-        f"Referer: https://chaturbate.com/{clean_room}/\r\n"
-        f"Origin: https://chaturbate.com\r\n"
-    )
-
-    target_idx = getattr(info, "selected_variant_idx", 0)
-    has_variants = bool(getattr(info, "selected_video_url", ""))
-    video_url = getattr(info, "selected_video_url", "") or info.hls_url
-    audio_url = getattr(info, "selected_audio_url", "") or None
-
-    if not has_variants:
-        try:
-            m_res = http_request(info.hls_url, headers=_media_headers(clean_room), proxy=proxy, timeout=8)
-            if m_res.ok and "#EXTM3U" in m_res.text:
-                m_pl = parse_hls_playlist(m_res.text, info.hls_url)
-                if m_pl.is_master and m_pl.variants:
-                    has_variants = True
-                    chosen = select_variant(m_pl.variants, max_height=max_height)
-                    if chosen and chosen in m_pl.variants:
-                        target_idx = m_pl.variants.index(chosen)
-                        video_url = chosen.url
-                        if chosen.audio_group and chosen.audio_group in m_pl.audio_playlists:
-                            audio_url = m_pl.audio_playlists[chosen.audio_group]
-        except Exception as exc:
-            logger.debug("record_stream_segmented: variant probe error for %s: %s", clean_room, exc)
 
     resilience_args = [
         "-rw_timeout", "15000000",
@@ -1508,44 +1605,17 @@ def record_stream_segmented(
         "-reconnect_delay_max", "10",
     ]
 
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-hide_banner",
-        "-loglevel", "warning",
-        "-headers", headers_str,
-    ]
-    cmd.extend(resilience_args)
-
-    if proxy:
-        cmd.extend(["-http_proxy", proxy])
-
-    if audio_url:
-        cmd.extend([
-            "-i", video_url,
-            "-headers", headers_str,
-        ])
-        cmd.extend(resilience_args)
-        if proxy:
-            cmd.extend(["-http_proxy", proxy])
-        cmd.extend([
-            "-i", audio_url,
-            "-c", "copy",
-        ])
-    elif has_variants:
-        cmd.extend([
-            "-i", video_url,
-            "-map", f"0:p:{target_idx}:v:0",
-            "-map", f"0:p:{target_idx}:a:0?",
-            "-c", "copy",
-        ])
-    else:
-        cmd.extend([
-            "-i", info.hls_url,
-            "-map", "0:v:0",
-            "-map", "0:a:0?",
-            "-c", "copy",
-        ])
+    cmd = _build_ffmpeg_hls_input_args(
+        ffmpeg_bin=ffmpeg_bin,
+        headers_str=headers_str,
+        resilience_args=resilience_args,
+        proxy=proxy,
+        video_url=video_url,
+        audio_url=audio_url,
+        target_idx=target_idx,
+        using_master_input=using_master_input,
+        extra_pre_args=["-hide_banner", "-loglevel", "warning"],
+    )
 
     now_prefix = datetime.now().strftime("%Y%m%d_%H%M%S")
     segment_pattern = str(out_dir / f"chaturbate_{clean_room}_{now_prefix}_%03d.ts")

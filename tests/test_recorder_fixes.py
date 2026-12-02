@@ -372,7 +372,7 @@ class TestProbeFallbacks(unittest.TestCase):
             '#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=2560x1440\n'
             "chunklist_1440.m3u8\n"
         )
-        fake_res = MagicMock(ok=True, text=master_m3u8)
+        fake_res = MagicMock(ok=True, text=master_m3u8, url="https://edge.example.com/master.m3u8")
         mock_http.return_value = fake_res
 
         proc_mock = MagicMock()
@@ -391,16 +391,190 @@ class TestProbeFallbacks(unittest.TestCase):
             res = record_stream_ffmpeg(info, out_file, stop_evt, max_duration_sec=10, max_height=1080)
 
             self.assertIsNotNone(res)
-            # Verify the command passed to Popen
+            # Verify the command passed to Popen uses the selected 1080p media playlist with 0:v:0 / 0:a:0?
             call_cmd = mock_popen.call_args[0][0]
-            # Variant 2 is 1080p (index 2 out of [360, 720, 1080, 1440])
+            self.assertIn("https://edge.example.com/chunklist_1080.m3u8", call_cmd)
             self.assertIn("-map", call_cmd)
-            self.assertIn("0:p:2:v:0", call_cmd)
-            self.assertIn("0:p:2:a:0?", call_cmd)
+            self.assertIn("0:v:0", call_cmd)
+            self.assertIn("0:a:0?", call_cmd)
+            self.assertNotIn("0:p:2:v:0", call_cmd)
             self.assertIn("-reconnect_streamed", call_cmd)
             self.assertIn("-reconnect_on_network_error", call_cmd)
             self.assertIn("-seg_max_retry", call_cmd)
             self.assertIn("-rw_timeout", call_cmd)
+
+    def test_probe_prefer_ts_does_not_double_fetch_master_playlist(self):
+        from core.net import HttpResult
+
+        master_m3u8 = (
+            "#EXTM3U\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n'
+            "chunklist_360.m3u8\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n'
+            "chunklist_720.m3u8\n"
+        )
+        calls = []
+
+        def fake_http(url, **kwargs):
+            calls.append(url)
+            if "/api/chatvideocontext/" in url:
+                return HttpResult(
+                    status=200,
+                    url=url,
+                    body=json.dumps({
+                        "room_status": "public",
+                        "hls_source": "https://edge.example.com/live/playlist_sfm4s.m3u8",
+                    }).encode(),
+                )
+            if url.endswith("playlist.m3u8"):
+                return HttpResult(status=200, url=url, body=master_m3u8.encode())
+            raise AssertionError(f"unexpected url {url}")
+
+        with patch("core.recorder.http_request", side_effect=fake_http):
+            info = probe_room("single_token_room", prefer_ts=True)
+
+        self.assertTrue(info.is_live)
+        self.assertEqual(info.hls_url, "https://edge.example.com/live/playlist.m3u8")
+        self.assertEqual(info.selected_variant_idx, 1)
+        self.assertEqual(info.selected_video_url, "https://edge.example.com/live/chunklist_720.m3u8")
+        self.assertEqual(calls.count("https://edge.example.com/live/playlist.m3u8"), 1)
+
+    @patch("core.recorder.record_stream_to_disk")
+    @patch("core.recorder.find_ffmpeg", return_value="/usr/bin/ffmpeg")
+    def test_record_stream_ffmpeg_falls_back_on_socks_proxy(self, _mock_ff, mock_py_rec):
+        mock_py_rec.return_value = Path("/tmp/fallback.mp4")
+        info = StreamInfo(room_id="socks_cam", is_live=True, hls_url="https://edge.example.com/playlist.m3u8")
+        res = record_stream_ffmpeg(
+            info,
+            self.tmp_dir / "out.mp4" if hasattr(self, "tmp_dir") else Path("/tmp/out.mp4"),
+            threading.Event(),
+            proxy="socks5://127.0.0.1:1080",
+        )
+        self.assertEqual(res, Path("/tmp/fallback.mp4"))
+        mock_py_rec.assert_called_once()
+
+    @patch("core.recorder.record_stream_to_disk")
+    @patch("subprocess.Popen")
+    @patch("core.recorder.find_ffmpeg", return_value="/usr/bin/ffmpeg")
+    def test_record_stream_ffmpeg_falls_back_to_python_on_nonzero_exit(self, _mock_ff, mock_popen, mock_py_rec):
+        proc_mock = MagicMock()
+        proc_mock.poll.return_value = 234
+        proc_mock.wait.return_value = 234
+        mock_popen.return_value = proc_mock
+
+        with TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "rec.mp4"
+            expected = Path(tmp) / "rec_py.mp4"
+            mock_py_rec.return_value = expected
+
+            info = StreamInfo(
+                room_id="fb_cam",
+                is_live=True,
+                hls_url="https://edge.example.com/master.m3u8",
+                selected_variant_idx=2,
+                selected_video_url="https://edge.example.com/chunklist_1080.m3u8",
+            )
+            fresh_info = StreamInfo(
+                room_id="fb_cam",
+                is_live=True,
+                hls_url="https://edge.example.com/master_fresh.m3u8",
+            )
+            res = record_stream_ffmpeg(
+                info,
+                out_file,
+                threading.Event(),
+                reprobe_fn=lambda: fresh_info,
+            )
+            self.assertEqual(res, expected)
+            mock_py_rec.assert_called_once()
+            self.assertEqual(mock_py_rec.call_args.kwargs["info"].hls_url, "https://edge.example.com/master_fresh.m3u8")
+
+    def test_real_ffmpeg_records_multi_variant_master_end_to_end(self):
+        import http.server
+        import subprocess
+        from core.muxer import find_ffmpeg
+
+        ffmpeg_bin = find_ffmpeg()
+        if not ffmpeg_bin:
+            self.skipTest("ffmpeg binary not installed")
+
+        with TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            seg = tdir / "seg0.ts"
+            subprocess.run([
+                ffmpeg_bin, "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+                "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                "-f", "mpegts", str(seg),
+            ], check=True, capture_output=True)
+            seg_bytes = seg.read_bytes()
+
+            master = (
+                "#EXTM3U\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.42e01e,mp4a.40.2"\n'
+                "chunklist_360.m3u8\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS="avc1.640028,mp4a.40.2"\n'
+                "chunklist_720.m3u8\n"
+            ).encode()
+            media = (
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n"
+                "#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n"
+            ).encode()
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
+                def do_GET(self):
+                    if "master" in self.path:
+                        data = master
+                    elif "chunklist" in self.path:
+                        data = media
+                    elif "seg0.ts" in self.path:
+                        data = seg_bytes
+                    else:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+                def log_message(self, *args):
+                    pass
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            port = srv.server_address[1]
+            srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                info = StreamInfo(
+                    room_id="live_e2e",
+                    is_live=True,
+                    hls_url=f"http://127.0.0.1:{port}/master.m3u8",
+                    selected_variant_idx=1,  # 720p (non-zero index!)
+                    selected_height=720,
+                    selected_width=1280,
+                    selected_video_url=f"http://127.0.0.1:{port}/chunklist_720.m3u8",
+                    selected_audio_url="",
+                )
+                out_mp4 = tdir / "saved.mp4"
+                stop_evt = threading.Event()
+                with patch("core.recorder.MIN_VALID_STREAM_BYTES", 1024):
+                    res = record_stream_ffmpeg(info, out_mp4, stop_evt, min_valid_bytes=1024)
+                self.assertEqual(res, out_mp4)
+                self.assertTrue(out_mp4.exists())
+                self.assertGreater(out_mp4.stat().st_size, 1024)
+
+                from core.muxer import inspect_media
+                meta = inspect_media(out_mp4)
+                codec_types = {s.get("codec_type") for s in meta.get("streams", [])}
+                self.assertIn("video", codec_types)
+                self.assertIn("audio", codec_types)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 class TestDoctorOffline(unittest.TestCase):

@@ -540,6 +540,7 @@ class TaskManager:
                     proxy=self.proxy,
                     min_valid_bytes=MIN_VALID_STREAM_BYTES,
                     max_height=self.max_recording_height,
+                    reprobe_fn=_reprobe,
                 )
             else:
                 result_mp4 = record_stream_to_disk(
